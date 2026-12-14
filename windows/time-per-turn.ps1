@@ -10,7 +10,27 @@
 # #1a1a1a ink, a single #024ad8 accent, 4px buttons, 1px hairlines.
 # Launch with time-per-turn.bat (WinForms needs a single-threaded apartment, hence -STA).
 
-param([string]$ConfigPath = (Join-Path $PSScriptRoot 'config.json'))
+param(
+    [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.json'),
+    [ValidateRange(0,127)][int]$ScheduledDays = 0,
+    [ValidateRange(0,1439)][int]$ScheduledMinute = 0
+)
+
+. (Join-Path $PSScriptRoot 'AutoLaunch.ps1')
+# Only scheduled starts are suppressed. Keep manual launches independent.
+$firstWindow = $false
+$script:LaunchEvent = [Threading.EventWaitHandle]::new($false, 'AutoReset', $script:LaunchEventName, [ref]$firstWindow)
+if ($ScheduledDays) {
+    if (-not $firstWindow) {
+        [void]$script:LaunchEvent.Set()
+        $script:LaunchEvent.Dispose()
+        return
+    }
+    if (-not (Test-LaunchWindow $ScheduledDays $ScheduledMinute (Get-Date))) {
+        $script:LaunchEvent.Dispose()
+        return
+    }
+}
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -259,7 +279,7 @@ function FN([double]$px)  { Font-Px $famNum ($px * $script:Scale) $numStyle }
 
 # ---------------- config ----------------
 function Load-Config {
-    $cfg = [pscustomobject]@{ Count = 6; TopMost = $true; Theme = 'light'; Bar = $false; WrapMinutes = 0 }
+    $cfg = [pscustomobject]@{ Count = 6; TopMost = $true; Theme = 'light'; Bar = $false; WrapMinutes = 0; Launch = New-LaunchPreference }
     # config.json is treated as untrusted data: plain JSON only (no object
     # deserialization), size-capped, and every field type- and range-checked.
     # Anything unexpected falls back to the defaults above.
@@ -277,6 +297,12 @@ function Load-Config {
         if ($j.TopMost -is [bool]) { $cfg.TopMost = $j.TopMost }
         if ($j.Bar -is [bool]) { $cfg.Bar = $j.Bar }
         if ($j.WrapMinutes -is [int] -and $j.WrapMinutes -ge 0 -and $j.WrapMinutes -le 59) { $cfg.WrapMinutes = $j.WrapMinutes }
+        $launch = $j.Launch
+        if ($launch -is [pscustomobject] -and $launch.Enabled -is [bool] -and
+            $launch.Days -is [int] -and $launch.Days -ge 1 -and $launch.Days -le 127 -and
+            $launch.Minute -is [int] -and $launch.Minute -ge 0 -and $launch.Minute -lt 1440) {
+            $cfg.Launch = New-LaunchPreference $launch.Enabled $launch.Days $launch.Minute
+        }
         # Only the two known theme names are accepted; anything else keeps the default.
         if ($j.Theme -is [string] -and ($j.Theme -ceq 'light' -or $j.Theme -ceq 'dark')) { $cfg.Theme = $j.Theme }
     } catch { }
@@ -293,6 +319,7 @@ function Save-Config {
         Bar      = [bool]$script:BarMode
         Theme    = [string]$script:ThemeName
         WrapMinutes = [int]$script:WrapMinutes
+        Launch = $script:Cfg.Launch
     } | ConvertTo-Json
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($script:ConfigFile))
     [IO.File]::WriteAllText($script:ConfigFile, $json, (New-Object Text.UTF8Encoding $false))
@@ -301,6 +328,7 @@ function Save-Config {
 . (Join-Path $PSScriptRoot 'TimeModel.ps1')
 
 $script:Cfg = Load-Config
+if ($ScheduledDays) { $script:Cfg.Launch = New-LaunchPreference $true $ScheduledDays $ScheduledMinute }
 $script:ThemeName = $script:Cfg.Theme
 $C = $Themes[$script:ThemeName]
 $script:Sw = New-Object System.Diagnostics.Stopwatch
@@ -886,11 +914,184 @@ function Update-SettingsHint {
         else { 'Capacity: {0} (1 min per speaker).' -f $capacity }
 }
 
+function Get-LaunchDraft {
+    $days = 0
+    foreach ($day in $script:LaunchButtons) {
+        if ($day.Checked) { $days = $days -bor $day.Tag }
+    }
+    $time = $script:LaunchPicker.Value
+    New-LaunchPreference $script:LaunchCheck.Checked $days (60 * $time.Hour + $time.Minute)
+}
+
+function Update-LaunchControls {
+    $draft = Get-LaunchDraft
+    $active = $draft.Enabled -and $null -ne $script:LaunchState
+    $script:LaunchPicker.Enabled = $active
+    foreach ($day in $script:LaunchButtons) {
+        $day.Enabled = $active
+        $day.FlatAppearance.CheckedBackColor = if ($active) { $Themes.light.Accent } else { $Themes.light.Hair }
+        $day.FlatAppearance.MouseOverBackColor = if ($day.Checked) { $Themes.light.BtnPrimaryHover } else { $Themes.light.Band }
+        $day.FlatAppearance.MouseDownBackColor = if ($day.Checked) { $Themes.light.BtnPrimaryPress } else { $Themes.light.Hair }
+        $day.ForeColor = if ($day.Checked -and $active) { $Themes.light.BtnPrimaryInk } else { $Themes.light.Ink }
+    }
+    $script:LaunchRepair.Visible = $false
+    $script:LaunchStatus.Width = S 292
+    $script:LaunchDirty = $false
+    if (-not $script:LaunchState) {
+        $script:LaunchStatus.Text = "Task Scheduler unavailable.`nCheck access and try again."
+        return
+    }
+    $initial = $script:LaunchState.Preference
+    $script:LaunchDirty = $draft.Enabled -ne $initial.Enabled -or
+        ($active -and ($draft.Days -ne $initial.Days -or $draft.Minute -ne $initial.Minute))
+    if (-not $active) {
+        $script:LaunchStatus.Text = if ($script:LaunchDirty) { 'Save to remove the schedule.' } else { 'Open the timer weekly while signed in to Windows.' }
+    } elseif (-not $draft.Days) {
+        $script:LaunchStatus.Text = 'Select at least one day.'
+    } elseif ($script:LaunchDirty) {
+        $now = Get-Date
+        $next = $now.Date.AddMinutes($draft.Minute)
+        while ($next -le $now -or -not ($draft.Days -band (1 -shl [int]$next.DayOfWeek))) { $next = $next.AddDays(1) }
+        $script:LaunchStatus.Text = "Next launch after saving`n" + $next.ToString('ddd, MMM d · HH:mm', [cultureinfo]'en-US')
+    } elseif ($script:LaunchState.Repair) {
+        $script:LaunchStatus.Text = "Missing or changed task.`nRepair using this app folder."
+        $script:LaunchStatus.Width = S 210
+        $script:LaunchRepair.Visible = $true
+    } else {
+        $script:LaunchStatus.Text = "Scheduled · Next launch`n" + $script:LaunchState.Next.ToString('ddd, MMM d · HH:mm', [cultureinfo]'en-US')
+    }
+}
+
+function New-LaunchWorker {
+    $worker = [powershell]::Create()
+    [void]$worker.AddScript('param($helper) . $helper').AddArgument((Join-Path $PSScriptRoot 'AutoLaunch.ps1')).AddStatement()
+    $worker
+}
+
+function Start-LaunchSave([switch]$Repair) {
+    if ($script:LaunchWorker) { return }
+    $draft = Get-LaunchDraft
+    if ($draft.Enabled -and -not $draft.Days) {
+        $script:LaunchButtons[0].Select()
+        return
+    }
+    if (-not $draft.Enabled) { $draft = New-LaunchPreference $false $script:LaunchState.Preference.Days $script:LaunchState.Preference.Minute }
+    $script:RepairingLaunch = [bool]$Repair
+    $script:SetDlg.AcceptButton.Text = 'Saving...'
+    $script:LaunchStatus.Text = if ($draft.Enabled) { 'Verifying auto launch...' } else { 'Removing schedule...' }
+    $script:SetDlg.Enabled = $false
+    try {
+        $script:LaunchWorker = New-LaunchWorker
+        [void]$script:LaunchWorker.AddCommand('Invoke-LaunchSave').AddArgument($draft).AddArgument($script:LaunchEvent).AddArgument($script:LaunchState.Xml)
+        $script:LaunchPending = $script:LaunchWorker.BeginInvoke()
+        $script:LaunchPoll.Start()
+    } catch {
+        Complete-LaunchSave $_.Exception.Message
+    }
+}
+
+function Complete-LaunchSave([string]$failure = '') {
+    $script:LaunchPoll.Stop()
+    try {
+        if (-not $failure) {
+            $result = $script:LaunchWorker.EndInvoke($script:LaunchPending)
+            if ($script:LaunchWorker.Streams.Error.Count) { throw $script:LaunchWorker.Streams.Error[-1].Exception.Message }
+            if ($result.Count -ne 1 -or -not $result[0].Preference) { throw 'Could not confirm the Windows schedule.' }
+            $script:LaunchState = $result[0]
+            $script:Cfg.Launch = $script:LaunchState.Preference
+        }
+    } catch {
+        $failure = $_.Exception.GetBaseException().Message
+    } finally {
+        if ($script:LaunchWorker) { $script:LaunchWorker.Dispose() }
+        $script:LaunchWorker = $null
+        $script:LaunchPending = $null
+        $script:SetDlg.Enabled = $true
+        $script:SetDlg.AcceptButton.Text = 'Save'
+    }
+    if ($failure) {
+        Update-LaunchControls
+        Show-ScheduleNotice ("Could not save Auto launch.`n`n" + $failure)
+    } elseif ($script:RepairingLaunch) {
+        Update-LaunchControls
+        try { Save-Config } catch { }
+    } else {
+        $script:SetDlg.DialogResult = 'OK'
+        $script:SetDlg.Close()
+    }
+}
+
+function Add-LaunchControls($dlg) {
+    $L = $Themes.light
+    $pref = $script:Cfg.Launch
+    try {
+        $script:LaunchState = Get-LaunchState $pref
+        $pref = $script:LaunchState.Preference
+        if (-not $script:LaunchState.Repair) { $script:Cfg.Launch = $pref }
+    } catch { $script:LaunchState = $null }
+    $script:LaunchCheck = New-Object Windows.Forms.CheckBox
+    $script:LaunchCheck.Name = 'AutoLaunch'
+    $script:LaunchCheck.Text = 'Auto launch'
+    $script:LaunchCheck.Font = FKM 14
+    $script:LaunchCheck.TabIndex = 4
+    $script:LaunchCheck.Checked = $pref.Enabled
+    $script:LaunchCheck.Enabled = $null -ne $script:LaunchState
+    $script:LaunchCheck.SetBounds((S 24), (S 278), (S 144), (S 28))
+    $script:LaunchPicker = New-Object Windows.Forms.DateTimePicker
+    $script:LaunchPicker.Name = 'LaunchTime'
+    $script:LaunchPicker.AccessibleName = 'Weekly launch time'
+    $script:LaunchPicker.TabIndex = 5
+    $script:LaunchPicker.Format = 'Custom'
+    $script:LaunchPicker.CustomFormat = 'HH:mm'
+    $script:LaunchPicker.ShowUpDown = $true
+    $script:LaunchPicker.Font = FK 15
+    $script:LaunchPicker.Value = [datetime]::Today.AddMinutes($pref.Minute)
+    $script:LaunchPicker.SetBounds((S 172), (S 280), (S 120), (S 30))
+    $script:LaunchStatus = New-DlgLabel '' (FK 12) $L.Sub 24 366 210 44
+    $script:LaunchStatus.Name = 'LaunchStatus'
+    $script:LaunchRepair = New-Button 'Repair' 'quiet' 78 32 { Start-LaunchSave -Repair } $L
+    $script:LaunchRepair.Name = 'RepairLaunch'
+    $script:LaunchRepair.TabIndex = 13
+    $script:LaunchRepair.Location = New-Object Drawing.Point((S 238), (S 366))
+    $script:LaunchButtons = foreach ($i in 0..6) {
+        $day = New-Object Windows.Forms.CheckBox
+        $day.Text = @('Mo','Tu','We','Th','Fr','Sa','Su')[$i]
+        $day.Name = 'Launch' + $day.Text
+        $day.AccessibleName = [string][DayOfWeek](($i + 1) % 7)
+        $day.Tag = 1 -shl (($i + 1) % 7)
+        $day.TabIndex = 6 + $i
+        $day.Appearance = 'Button'
+        $day.TextAlign = 'MiddleCenter'
+        $day.FlatStyle = 'Flat'
+        $day.BackColor = $L.Paper
+        $day.FlatAppearance.BorderColor = $L.Hair
+        $day.Font = FKM 12
+        $day.SetBounds((S (24 + 42 * $i)), (S 318), (S 40), (S 34))
+        $day.Checked = [bool]($pref.Days -band $day.Tag)
+        $day.add_CheckedChanged({ Update-LaunchControls })
+        $dlg.Controls.Add($day)
+        $day
+    }
+    $script:LaunchCheck.add_CheckedChanged({ Update-LaunchControls })
+    $script:LaunchPicker.add_ValueChanged({ Update-LaunchControls })
+    $dlg.Controls.AddRange(@($script:LaunchCheck,$script:LaunchPicker,$script:LaunchStatus,$script:LaunchRepair))
+    $dlg.add_FormClosing({
+        param($sender, $eventArgs)
+        if ($script:LaunchWorker) { $eventArgs.Cancel = $true }
+    })
+    $script:LaunchPoll = New-Object Windows.Forms.Timer
+    $script:LaunchPoll.Interval = 150
+    $script:LaunchPoll.add_Tick({
+        if ($script:LaunchPending.IsCompleted) { Complete-LaunchSave }
+    })
+    Update-LaunchControls
+}
+
 function Show-Settings {
     $dlg = New-Object Windows.Forms.Form
     $dlg.Name = 'Settings'
     $dlg.Text = 'Meeting settings'
-    $dlg.ClientSize = New-Object Drawing.Size((S 340), (S 488))
+    $dlg.ClientSize = New-Object Drawing.Size((S 340), (S 548))
     $dlg.StartPosition = 'CenterParent'
     $dlg.FormBorderStyle = 'FixedDialog'
     $dlg.MaximizeBox = $false
@@ -916,7 +1117,7 @@ function Show-Settings {
     $num.BorderStyle = 'FixedSingle'
     $num.SetBounds((S 24), (S 98), (S 120), (S 32))
 
-    $l2 = New-DlgLabel 'End time' (FKM 14) $L.Ink 172 72 144 22
+    $l2 = New-DlgLabel 'End time' (FKM 14) $L.Ink 172 72 164 22
     $dt = New-Object Windows.Forms.DateTimePicker
     $dt.Name = 'MeetingEnd'
     $dt.TabIndex = 1
@@ -940,7 +1141,7 @@ function Show-Settings {
     $wrap.Value = $script:WrapMinutes
     $wrap.Font = FK 15
     $wrap.SetBounds((S 24), (S 202), (S 120), (S 32))
-    $resetHint = New-DlgLabel "Changing speakers, end time, or wrap-up starts a new meeting." (FK 13) $L.Ink 24 244 292 48
+    $resetHint = New-DlgLabel "Changing speakers, end time, or wrap-up starts a new meeting." (FK 12) $L.Sub 24 236 292 38
     $script:SetNum = $num
     $script:SetDt = $dt
     $script:SetHint = $h1
@@ -967,9 +1168,11 @@ function Show-Settings {
     $cbTop.Font = FK 14
     $cbTop.ForeColor = $L.Ink
     $cbTop.Checked = $script:TopMostPref
-    $cbTop.SetBounds((S 24), (S 300), (S 292), (S 26))
+    $cbTop.Name = 'AlwaysOnTop'
+    $cbTop.SetBounds((S 172), (S 201), (S 144), (S 26))
 
     $script:SetDlg = $dlg
+    Add-LaunchControls $dlg
     $script:SetStartOver = $false
     $restart = New-Button 'New meeting' 'quiet' 120 36 {
         $defaultEnd = Get-NextHour
@@ -982,9 +1185,9 @@ function Show-Settings {
             $script:SetProposedEnd = $defaultEnd; $script:SetStartOver = $true; $script:SetDlg.DialogResult = 'OK'; $script:SetDlg.Close()
         }
     } $L
-    $restart.TabIndex = 4
-    $restart.Location = New-Object Drawing.Point((S 24), (S 350))
-    $h2 = New-DlgLabel "Clear all turns and restore the default end time." (FK 12) $L.Sub 156 348 170 40
+    $restart.TabIndex = 14
+    $restart.Location = New-Object Drawing.Point((S 24), (S 420))
+    $h2 = New-DlgLabel "Clear all turns and restore the default end time." (FK 12) $L.Sub 156 418 170 40
 
     $save = New-Button 'Save' 'primary' 92 44 {
         $count = [int]$script:SetNum.Value
@@ -996,18 +1199,26 @@ function Show-Settings {
                 return
             }
         }
+        if ($script:LaunchDirty) { Start-LaunchSave; return }
         $script:SetDlg.DialogResult = 'OK'
         $script:SetDlg.Close()
     } $L
-    $save.TabIndex = 6
+    $save.TabIndex = 16
     $dlg.AcceptButton = $save
-    $save.Location = New-Object Drawing.Point((S 224), (S 420))
+    $save.Location = New-Object Drawing.Point((S 224), (S 480))
     $cancel = New-Button 'Cancel' 'outline' 84 44 { $script:SetDlg.DialogResult = 'Cancel'; $script:SetDlg.Close() } $L
-    $cancel.TabIndex = 5
+    $cancel.TabIndex = 15
     $dlg.CancelButton = $cancel
-    $cancel.Location = New-Object Drawing.Point((S 132), (S 420))
+    $cancel.Location = New-Object Drawing.Point((S 132), (S 480))
 
     $dlg.Controls.AddRange(@($title, $l1, $num, $l2, $dt, $h1, $wrapLabel, $wrap, $resetHint, $cbTop, $restart, $h2, $cancel, $save))
+    $availableHeight = [Windows.Forms.Screen]::FromControl($form).WorkingArea.Height - (S 16)
+    if ($dlg.Height -gt $availableHeight) {
+        $dlg.AutoScroll = $true
+        $dlg.AutoScrollMinSize = $dlg.ClientSize
+        $dlg.Width += [Windows.Forms.SystemInformation]::VerticalScrollBarWidth
+        $dlg.Height = $availableHeight
+    }
 
     if ($dlg.ShowDialog($form) -eq 'OK') {
         $script:TopMostPref = $cbTop.Checked
@@ -1019,6 +1230,7 @@ function Show-Settings {
         try { Save-Config } catch { }
         Refresh-All
     }
+    $script:LaunchPoll.Dispose()
     $dlg.Dispose()
 }
 
@@ -1247,3 +1459,4 @@ $timer.Start()
 [void]$form.ShowDialog()
 $form.Dispose()
 $tips.Dispose()
+$script:LaunchEvent.Dispose()

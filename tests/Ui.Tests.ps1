@@ -7,6 +7,7 @@ $windows = Join-Path $repo 'windows'
 $source = [IO.File]::ReadAllText((Join-Path $windows 'time-per-turn.ps1'))
 $bootstrap = $source.Substring(0, $source.IndexOf('# ---------------- start ----------------'))
 $bootstrap = $bootstrap.Replace('$dlg.ShowDialog($form)', '(Invoke-TestDialog $dlg)')
+$bootstrap = $bootstrap.Replace('$script:LaunchEventName, [ref]', '[guid]::NewGuid().ToString(), [ref]')
 # Feed screen coordinates to the real handlers without moving the desktop cursor.
 $bootstrap = $bootstrap.Replace('[Windows.Forms.Cursor]::Position', '$script:TestCursorPosition')
 $bootstrap = $bootstrap.Replace('$notice.ShowDialog($script:SetDlg)', '(Invoke-TestNotice $notice)')
@@ -16,7 +17,54 @@ $bootstrapPath = Join-Path $testDirectory 'Application.ps1'
 [IO.File]::WriteAllText($bootstrapPath, $bootstrap, (New-Object Text.UTF8Encoding $true))
 $modelPath = Join-Path $testDirectory 'TimeModel.ps1'
 Copy-Item -LiteralPath (Join-Path $windows 'TimeModel.ps1') -Destination $modelPath
+$launchPath = Join-Path $testDirectory 'AutoLaunch.ps1'
+$helper = [IO.File]::ReadAllText((Join-Path $windows 'AutoLaunch.ps1'))
+$helper = $helper.Replace('New-Object -ComObject Schedule.Service', "throw 'Real scheduler access in UI test'")
+$helper = $helper.Replace('$signal.WaitOne(12000)', '$signal.WaitOne(100)')
+[IO.File]::WriteAllText($launchPath, $helper, (New-Object Text.UTF8Encoding $true))
 . $bootstrapPath
+# The UI and the real background save share one fake scheduler.
+$script:Fake = [hashtable]::Synchronized(@{ Task = $null; Writes = 0; Runs = 0; Restores = 0; Signal = $script:LaunchEvent })
+$script:MockScheduler = {
+param($store)
+$script:Fake = $store
+function Get-LaunchState($fallback) {
+    if ($script:Fake.Case -eq 'Unavailable') { throw 'Access denied' }
+    $pref = $fallback
+    $task = $null
+    if ($script:Fake.Task) {
+        $pref = $script:Fake.Task
+        $task = [pscustomobject]@{ Store = $script:Fake }
+        $task | Add-Member -MemberType ScriptMethod -Name Run -Value {
+            $this.Store.Runs++
+            if ($this.Store.Case -ne 'Timeout') { [void]$this.Store.Signal.Set() }
+        }
+    }
+    [pscustomobject]@{ Preference = $pref; Repair = ($pref.Enabled -and !$task); Next = [datetime]::Today.AddDays(1).AddMinutes($pref.Minute); Task = $task; Xml = [string]$script:Fake.Xml }
+}
+function Set-LaunchTask($pref) {
+    if ($script:Fake.Case -eq 'WriteFailure') { throw 'Test failure' }
+    $script:Fake.Writes++
+    $script:Fake.Previous = $script:Fake.Task
+    $script:Fake.Task = if ($pref.Enabled) { $pref }
+    $script:Fake.Xml = if ($pref.Enabled) { "task-$($script:Fake.Writes)" }
+    if ($script:Fake.Case -eq 'Mismatch') { $script:Fake.Task = New-LaunchPreference $true 1 60 }
+    if ($pref.Enabled) { [pscustomobject]@{ Xml = $script:Fake.Xml } }
+}
+function Restore-LaunchTask($previousXml, $writtenXml) {
+    if ($writtenXml -ne $script:Fake.Xml) { throw 'Missing written snapshot' }
+    $script:Fake.Restores++
+    $script:Fake.Task = $script:Fake.Previous
+    $script:Fake.Xml = $previousXml
+}
+}
+. $script:MockScheduler $script:Fake
+$script:OriginalWorker = ${function:New-LaunchWorker}
+function New-LaunchWorker {
+    $worker = & $script:OriginalWorker
+    [void]$worker.AddScript($script:MockScheduler.ToString()).AddArgument($script:Fake).AddStatement()
+    $worker
+}
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
 using System;
 using System.Reflection;
@@ -104,6 +152,15 @@ function Invoke-TestNotice($notice) {
         $notice.AcceptButton.PerformClick()
     } finally { $notice.Close() }
 }
+function Wait-LaunchSave($dialog) {
+    Assert ($script:LaunchPoll.Enabled -and !$dialog.Enabled -and $dialog.AcceptButton.Text -eq 'Saving...') 'Saving locks the draft until verification finishes'
+    $deadline = [datetime]::UtcNow.AddSeconds(6)
+    while ($script:LaunchPoll.Enabled -and [datetime]::UtcNow -lt $deadline) {
+        [Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 10
+    }
+    Assert (!$script:LaunchPoll.Enabled -and !$script:LaunchWorker) 'Save finishes without blocking the UI thread'
+}
 function Invoke-TestDialog($dialog) {
     $dialog.Show()
     try {
@@ -121,11 +178,10 @@ function Invoke-TestDialog($dialog) {
             }
             'Unrelated' {
                 Assert ($dialog.Controls['SpeakerCount'].Value -eq 6) 'Opening past-deadline settings must preserve speaker count'
-                $alwaysOnTop = @($dialog.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] })
-                Assert ($alwaysOnTop.Count -eq 1 -and $alwaysOnTop[0].Text -notmatch 'sound') 'Settings offer only the existing always-on-top checkbox'
-                $before = $alwaysOnTop[0].Checked
-                [TimerTestInput]::Click($alwaysOnTop[0])
-                Assert ($alwaysOnTop[0].Checked -ne $before) 'Clicking always-on-top toggles the preference'
+                $alwaysOnTop = $dialog.Controls['AlwaysOnTop']
+                $before = $alwaysOnTop.Checked
+                [TimerTestInput]::Click($alwaysOnTop)
+                Assert ($alwaysOnTop.Checked -ne $before) 'Clicking always-on-top toggles the preference'
                 [TimerTestInput]::DialogKey($dialog, [Windows.Forms.Keys]::Enter)
                 Assert ($dialog.DialogResult -eq 'OK') 'Enter must save settings'
             }
@@ -170,9 +226,71 @@ function Invoke-TestDialog($dialog) {
                 $dialog.AcceptButton.PerformClick()
             }
             'Cancel' {
+                $dialog.Controls['AutoLaunch'].Checked = $true
                 $dialog.Controls['MeetingEnd'].Value = (Get-Date).AddHours(2)
                 $dialog.CancelButton.PerformClick()
                 Assert ($dialog.DialogResult -eq 'Cancel') 'Cancel button discards the draft'
+            }
+            'Launch' {
+                $picker = $dialog.Controls['LaunchTime']
+                Assert (!$picker.Enabled -and $picker.Value.ToString('HH:mm') -eq '15:05' -and $dialog.Controls['LaunchMo'].Checked) 'The default launch is Monday 15:05'
+                [TimerTestInput]::Click($dialog.Controls['AutoLaunch'])
+                Assert ($picker.Enabled -and $picker.CustomFormat -eq 'HH:mm') 'Auto launch enables the time-only picker'
+                if ($RenderDirectory) { Save-DialogRender $dialog 'launch' }
+                [TimerTestInput]::Click($dialog.Controls['LaunchMo'])
+                $dialog.AcceptButton.PerformClick()
+                Assert ($dialog.Visible -and !$script:Fake.Writes -and $script:LaunchStatus.Text.Contains('at least one')) 'Reject an empty week'
+                $dialog.Controls['LaunchSu'].Checked = $true
+                $dialog.Controls['LaunchWe'].Checked = $true
+                $picker.Value = [datetime]::Today.AddMinutes(545)
+                Assert ($script:LaunchStatus.Text.Contains('09:05') -and !$dialog.Controls['TestLaunch']) 'Preview unsaved changes without a Test button'
+                $dialog.AcceptButton.PerformClick()
+                Wait-LaunchSave $dialog
+                Assert ($dialog.DialogResult -eq 'OK' -and $script:Fake.Runs -eq 1) "Automatic verification closes on success. $script:NoticeReason"
+            }
+            'EditLaunch' {
+                Assert (!$script:LaunchRepair.Visible -and $script:LaunchStatus.Text.Contains('Scheduled')) 'A healthy task needs no extra action'
+                $dialog.Controls['LaunchWe'].Checked = $false
+                $dialog.Controls['LaunchTime'].Value = [datetime]::Today
+                $dialog.AcceptButton.PerformClick()
+                Wait-LaunchSave $dialog
+            }
+            'Repair' {
+                Assert ($script:LaunchRepair.Visible) 'Missing task offers repair'
+                $script:LaunchRepair.PerformClick()
+                Wait-LaunchSave $dialog
+                Assert (!$script:LaunchRepair.Visible -and $script:LaunchStatus.Text.Contains('Scheduled')) 'Repair verifies and refreshes the registered state'
+                $dialog.CancelButton.PerformClick()
+            }
+            'WriteFailure' {
+                $dialog.Controls['AutoLaunch'].Checked = $false
+                $dialog.AcceptButton.PerformClick()
+                Wait-LaunchSave $dialog
+                Assert ($dialog.Visible -and $script:NoticeReason.Contains('Test failure')) "Write failure must keep the draft and show the cause. $script:NoticeReason"
+                $dialog.CancelButton.PerformClick()
+            }
+            'DisableLaunch' {
+                $dialog.Controls['AutoLaunch'].Checked = $false
+                $dialog.AcceptButton.PerformClick()
+                Wait-LaunchSave $dialog
+            }
+            'UnchangedLaunch' {
+                $dialog.AcceptButton.PerformClick()
+                Assert ($dialog.DialogResult -eq 'OK' -and !$script:LaunchPoll.Enabled) 'Unchanged schedule saves immediately'
+            }
+            { $_ -in 'Timeout','Mismatch' } {
+                $dialog.Controls['AutoLaunch'].Checked = $true
+                $dialog.Controls['LaunchTime'].Value = [datetime]::Today.AddHours(10)
+                $dialog.AcceptButton.PerformClick()
+                Wait-LaunchSave $dialog
+                Assert ($dialog.Visible -and $dialog.Enabled -and $dialog.AcceptButton.Text -eq 'Save' -and $script:LaunchDirty) 'Failed verification leaves the draft editable'
+                Assert ($script:NoticeReason -match 'restored|No new schedule') "Restore outcome is visible. $script:NoticeReason"
+                $dialog.CancelButton.PerformClick()
+            }
+            'Unavailable' {
+                Assert (!$script:LaunchCheck.Enabled -and $script:LaunchStatus.Text.Contains('unavailable')) 'Task Scheduler access failure disables only scheduling'
+                $dialog.AcceptButton.PerformClick()
+                Assert ($dialog.DialogResult -eq 'OK') 'Other settings still work'
             }
         }
         $dialog.DialogResult
@@ -235,6 +353,13 @@ try {
     Assert ((Get-RemainingMessage 60) -eq '1 min left') 'Exactly one minute left reads naturally'
     Assert ((Get-RemainingMessage 65) -eq '1 min 5 sec left') 'Mixed minutes and seconds are shown'
     Assert ((Get-RemainingMessage 0.2) -eq '1 sec left') 'Remaining seconds round up'
+    [IO.File]::WriteAllText($script:ConfigFile, '{"Launch":{"Enabled":true,"Days":128,"Minute":1440}}')
+    Assert (!(Load-Config).Launch.Enabled) 'Invalid launch preferences are ignored'
+    Assert (Test-LaunchWindow 2 905 ([datetime]'2026-12-21 15:05')) 'Launch on schedule'
+    Assert (!(Test-LaunchWindow 2 905 ([datetime]'2026-12-21 15:04'))) 'Never launch early'
+    Assert (!(Test-LaunchWindow 2 905 ([datetime]'2026-12-22 15:05'))) 'Do not launch on unselected days'
+    Assert (Test-LaunchWindow 2 1435 ([datetime]'2026-12-22 00:10')) 'Resume within 15 minutes across midnight'
+    Assert (!(Test-LaunchWindow 2 1435 ([datetime]'2026-12-22 00:10:01'))) 'Skip stale launches'
 
     # The presenter bar displays consecutive speaker numbers near the current turn.
     foreach ($case in @(
@@ -457,6 +582,41 @@ try {
     $script:DialogCase = 'Cancel'
     Show-Settings
     Assert ($script:End -eq $expectedEnd -and $script:Idx -eq 1 -and $script:Sw.IsRunning -and $script:Undo) 'Cancel preserves the live meeting'
+    Assert ($script:Fake.Writes -eq 0) 'Cancel and unrelated saves leave Task Scheduler untouched'
+    $script:DialogCase = 'Launch'
+    Show-Settings
+    Assert ($script:Fake.Writes -eq 1 -and $script:Fake.Task.Days -eq 9 -and (Load-Config).Launch.Minute -eq 545) 'Sunday and Wednesday at 09:05 persist'
+    $script:DialogCase = 'EditLaunch'
+    Show-Settings
+    Assert ($script:Fake.Writes -eq 2 -and $script:Fake.Task.Days -eq 1 -and $script:Fake.Task.Minute -eq 0) 'Update the same schedule to Sunday midnight'
+    $script:DialogCase = 'UnchangedLaunch'
+    Show-Settings
+    Assert ($script:Fake.Runs -eq 2 -and $script:Fake.Writes -eq 2) 'Skip verification when nothing changed'
+    $script:Fake.Task = $null
+    $script:Fake.Xml = $null
+    $script:DialogCase = 'Repair'
+    Show-Settings
+    $script:DialogCase = 'WriteFailure'
+    $script:Fake.Case = $script:DialogCase
+    Show-Settings
+    Assert ($script:Fake.Writes -eq 3 -and (Load-Config).Launch.Enabled) 'Failed writes preserve the repaired preference'
+    $script:DialogCase = 'Timeout'
+    $script:Fake.Case = $script:DialogCase
+    Show-Settings
+    Assert ($script:Fake.Restores -eq 1 -and $script:Fake.Task.Minute -eq 0 -and (Load-Config).Launch.Minute -eq 0) 'Timeout restores the previous task and preserves config'
+    $script:DialogCase = 'DisableLaunch'
+    $script:Fake.Case = $script:DialogCase
+    Show-Settings
+    Assert ($script:Fake.Writes -eq 5 -and !$script:Fake.Task -and !(Load-Config).Launch.Enabled) 'Disabling removes the task once'
+    $script:DialogCase = 'Mismatch'
+    $script:Fake.Case = $script:DialogCase
+    Show-Settings
+    Assert ($script:Fake.Restores -eq 2 -and !$script:Fake.Task -and $script:Fake.Runs -eq 4) 'Invalid new task is removed before execution'
+    $script:DialogCase = 'Unavailable'
+    $script:Fake.Case = $script:DialogCase
+    Show-Settings
+    Assert ($script:Fake.Writes -eq 6 -and !$script:Fake.Task -and !(Load-Config).Launch.Enabled) 'Scheduler access failure leaves preferences intact'
+    Assert ($script:End -eq $expectedEnd -and $script:Idx -eq 1 -and $script:Sw.IsRunning -and $script:Undo) 'Scheduling preserves the running meeting and Undo'
 
     foreach ($theme in @('light','dark')) {
         Set-Theme $theme
@@ -567,7 +727,8 @@ try {
     $script:Sw.Stop()
     $form.Dispose()
     $tips.Dispose()
-    foreach ($file in @($bootstrapPath, $modelPath, (Join-Path $testDirectory 'config.json'))) {
+    $script:LaunchEvent.Dispose()
+    foreach ($file in @($bootstrapPath, $modelPath, $launchPath, (Join-Path $testDirectory 'config.json'))) {
         if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
     }
     [IO.Directory]::Delete($testDirectory)

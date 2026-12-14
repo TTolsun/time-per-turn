@@ -1,5 +1,5 @@
 ﻿# Exercise the files extracted from the release ZIPs using isolated settings.
-param([string]$PackageDirectory = (Join-Path $PSScriptRoot '..\dist'))
+param([string]$PackageDirectory = (Join-Path $PSScriptRoot '..\dist'), [switch]$WindowsOnly)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('time-per-turn ' + [guid]::NewGuid().ToString('N'))
@@ -36,18 +36,20 @@ function Test-BatLaunch {
     }
 }
 try {
-    if (-not $env:CHROME_FOR_TESTING) { throw 'Set CHROME_FOR_TESTING to the Chrome for Testing executable.' }
+    if (-not $WindowsOnly -and -not $env:CHROME_FOR_TESTING) { throw 'Set CHROME_FOR_TESTING to the Chrome for Testing executable.' }
     [void][IO.Directory]::CreateDirectory($testRoot)
-    foreach ($name in @('Windows','Chrome')) {
+    $packages = if ($WindowsOnly) { 'Windows' } else { @('Windows','Chrome') }
+    foreach ($name in $packages) {
         $zip = Join-Path $PackageDirectory ("time-per-turn-{0}.zip" -f $name)
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $testRoot $name))
     }
     $entries = @(Get-ChildItem -LiteralPath $windows -Name | Sort-Object)
-    if (Compare-Object $entries @('time-per-turn.bat','time-per-turn.ps1','TimeModel.ps1')) { throw 'Unexpected Windows package contents.' }
-    $manifest = Get-Content -LiteralPath (Join-Path $extension 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($manifest.name -cne 'Time per Turn') { throw 'Unexpected extension display name.' }
+    if (Compare-Object $entries @('time-per-turn.bat','time-per-turn.ps1','TimeModel.ps1','AutoLaunch.ps1')) { throw 'Unexpected Windows package contents.' }
     Test-BatLaunch
     Write-Host 'Extracted BAT launched, closed and saved its settings.'
+    if ($WindowsOnly) { return }
+    $manifest = Get-Content -LiteralPath (Join-Path $extension 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($manifest.name -cne 'Time per Turn') { throw 'Unexpected extension display name.' }
     $env:TIMER_EXTENSION_DIR = $extension
     & node --test (Join-Path $PSScriptRoot 'chrome-model.test.mjs') (Join-Path $PSScriptRoot 'chrome-ui.test.mjs')
     if ($LASTEXITCODE -ne 0) { throw 'Packaged extension tests failed.' }
