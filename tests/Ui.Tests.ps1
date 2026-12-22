@@ -17,6 +17,8 @@ $bootstrapPath = Join-Path $testDirectory 'Application.ps1'
 [IO.File]::WriteAllText($bootstrapPath, $bootstrap, (New-Object Text.UTF8Encoding $true))
 $modelPath = Join-Path $testDirectory 'TimeModel.ps1'
 Copy-Item -LiteralPath (Join-Path $windows 'TimeModel.ps1') -Destination $modelPath
+$iconPath = Join-Path $testDirectory 'timer.ico'
+Copy-Item -LiteralPath (Join-Path $windows 'timer.ico') -Destination $iconPath
 $launchPath = Join-Path $testDirectory 'AutoLaunch.ps1'
 $helper = [IO.File]::ReadAllText((Join-Path $windows 'AutoLaunch.ps1'))
 $helper = $helper.Replace('New-Object -ComObject Schedule.Service', "throw 'Real scheduler access in UI test'")
@@ -405,6 +407,7 @@ try {
     $btnUndo.PerformClick()
     Assert ($script:Idx -eq 1 -and $script:Sw.IsRunning) 'Undo after Finish restores the running speaker'
     $beforeMinimize = $form.Bounds
+    Assert ($timerIcon -and $form.Icon -eq $timerIcon) 'The timer window uses the packaged icon'
     [void][TimerTestInput]::SendMessage($form.Handle, 0x112, [IntPtr]0xF020, [IntPtr]::Zero)
     Assert ($script:BarMode -and $form.TopMost -and $form.WindowState -eq 'Normal') 'The native minimize command opens the presenter bar'
     Assert ($form.Location -eq $beforeMinimize.Location) 'Minimizing anchors the bar to the timer position'
@@ -728,7 +731,8 @@ try {
     $form.Dispose()
     $tips.Dispose()
     $script:LaunchEvent.Dispose()
-    foreach ($file in @($bootstrapPath, $modelPath, $launchPath, (Join-Path $testDirectory 'config.json'))) {
+    if ($timerIcon) { $timerIcon.Dispose() }
+    foreach ($file in @($bootstrapPath, $modelPath, $launchPath, $iconPath, (Join-Path $testDirectory 'config.json'))) {
         if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
     }
     [IO.Directory]::Delete($testDirectory)

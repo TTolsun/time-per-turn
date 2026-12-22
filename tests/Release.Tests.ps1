@@ -44,7 +44,7 @@ try {
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $testRoot $name))
     }
     $entries = @(Get-ChildItem -LiteralPath $windows -Name | Sort-Object)
-    if (Compare-Object $entries @('time-per-turn.bat','time-per-turn.ps1','TimeModel.ps1','AutoLaunch.ps1')) { throw 'Unexpected Windows package contents.' }
+    if (Compare-Object $entries @('time-per-turn.bat','time-per-turn.ps1','TimeModel.ps1','AutoLaunch.ps1','timer.ico')) { throw 'Unexpected Windows package contents.' }
     Test-BatLaunch
     Write-Host 'Extracted BAT launched, closed and saved its settings.'
     if ($WindowsOnly) { return }

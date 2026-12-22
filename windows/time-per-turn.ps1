@@ -44,6 +44,8 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 public static class MtNative {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -207,6 +209,8 @@ public class MtButton : Button {
 
 # Render sharply on high-DPI screens; every pixel size below goes through S.
 [void][MtNative]::SetProcessDPIAware()
+# Group timer windows separately from other PowerShell sessions.
+[void][MtNative]::SetCurrentProcessExplicitAppUserModelID('TTolsun.TimePerTurn')
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $script:Scale = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero).DpiX / 96.0
 function S([double]$v) { [int][math]::Round($v * $script:Scale) }
@@ -445,7 +449,11 @@ $form.TopMost = $script:TopMostPref
 $script:NormalMin = $form.MinimumSize
 $form.KeyPreview = $true
 $form.Font = FK 13
-try { $form.Icon = [Drawing.Icon]::ExtractAssociatedIcon((Get-Process -Id $PID).Path) } catch { }
+$timerIcon = $null
+try {
+    $timerIcon = [Drawing.Icon]::new((Join-Path $PSScriptRoot 'timer.ico'))
+    $form.Icon = $timerIcon
+} catch { Write-Warning "Could not load timer.ico: $_" }
 
 $strip = New-Object MtCanvas
 $strip.Dock = 'Top'
@@ -1458,5 +1466,6 @@ if ($script:Cfg.Bar) { Set-BarMode $true }
 $timer.Start()
 [void]$form.ShowDialog()
 $form.Dispose()
+if ($timerIcon) { $timerIcon.Dispose() }
 $tips.Dispose()
 $script:LaunchEvent.Dispose()
