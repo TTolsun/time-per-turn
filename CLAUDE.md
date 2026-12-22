@@ -1,4 +1,20 @@
-# CLAUDE.md
+# Time per Turn development
+
+## Windows 1.8 and later
+
+Build with `powershell.exe -NoProfile -File .\scripts\Build-Release.ps1`. Use C# 5 syntax with the .NET Framework compiler included in Windows. The app runs without PowerShell.
+
+- `windows/Meeting.cs` handles time allocation and undo.
+- `windows/Program.cs` handles activation and user settings.
+- `windows/TimerWindow.cs`, `Display.cs`, `Controls.cs` and `Settings.cs` implement WinForms.
+- `windows/Scheduler.cs` verifies a per-user weekly task.
+- Run `tests/Windows.Tests.ps1` for C# checks. Optional `-RenderDirectory dist/render` captures the windows. Optional `-VerifyScheduler` creates, runs and removes a uniquely named test task.
+- Run `tests/Release.Tests.ps1 -WindowsOnly` to launch and close the packaged executable. Use a clean test account because closing saves preferences under LocalAppData.
+- Release tags build TimePerTurn.exe and time-per-turn-Chrome.zip and prepare a draft on GitHub.
+
+## Chrome and legacy Windows reference (through v1.7.1)
+
+The following guide describes Chrome and the previous PowerShell app retained for regression comparison.
 
 Developer guide for the Windows timer and Chrome extension.
 

@@ -21,7 +21,13 @@ function Write-Package([string]$name, [string]$root, [string[]]$files) {
 }
 
 $repo = Split-Path -Parent $PSScriptRoot
-Write-Package 'time-per-turn-Windows.zip' (Join-Path $repo 'windows') @('time-per-turn.bat', 'time-per-turn.ps1', 'TimeModel.ps1', 'AutoLaunch.ps1', 'timer.ico')
+$compiler = Join-Path $env:windir 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+$windows = Join-Path $repo 'windows'
+$files = (Get-ChildItem -LiteralPath $windows -Filter '*.cs').FullName
+$exe = Join-Path $destination 'TimePerTurn.exe'
+& $compiler /nologo /target:winexe /optimize+ /platform:anycpu "/win32icon:$windows\timer.ico" "/out:$exe" /r:System.Runtime.Serialization.dll $files
+if ($LASTEXITCODE) { throw 'Windows compilation failed.' }
+Get-Item -LiteralPath $exe
 $extensionRoot = Join-Path $repo 'chrome-extension'
 $files = @(Get-ChildItem -LiteralPath $extensionRoot -File -Recurse | ForEach-Object {
     $_.FullName.Substring($extensionRoot.Length + 1).Replace('\', '/')

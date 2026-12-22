@@ -6,7 +6,9 @@
 
 ### Windows에서 실행
 
-[Windows용 ZIP](https://github.com/TTolsun/time-per-turn/releases/latest/download/time-per-turn-Windows.zip)을 폴더에 풀고 `time-per-turn.bat`을 더블클릭하세요. 압축을 푼 파일은 같은 폴더에 두세요. Windows PowerShell 5.1로 실행되며 설정은 같은 폴더의 `config.json`에 저장됩니다.
+[TimePerTurn.exe 다운로드](https://github.com/TTolsun/time-per-turn/releases/latest/download/TimePerTurn.exe) 후 파일을 더블클릭하세요. Windows 10·11용 단일 실행 파일입니다. 압축 해제, PowerShell, 별도 설치가 필요 없습니다. GitHub 배포본은 서명되지 않아 SmartScreen 경고가 표시되거나 회사 보안 정책에 따라 실행이 제한될 수 있습니다.
+
+**v1.7.1에서 업데이트**할 때 기존 설정을 가져오려면 첫 실행 전에 기존 `config.json`이 있는 폴더에 EXE를 놓으세요. 이후 설정은 `%LOCALAPPDATA%\TimePerTurn\config.json`에 저장됩니다. 기존 자동 실행 예약은 **Settings → Repair**로 EXE에 다시 연결하세요. 먼저 EXE를 계속 사용할 위치로 옮겨 두세요.
 
 ### Windows에서 매주 자동으로 열기
 
@@ -95,20 +97,19 @@ Windows에서는 타이머 제목 표시줄의 **최소화(–)** 버튼을 누�
 
 | 폴더 | 역할 |
 |---|---|
-| `windows/` | Windows 실행용 BAT, WinForms 화면, 자동 실행 예약, 시간 계산 및 발표 전환 모델 |
+| `windows/` | Windows C# 소스, 이전 버전 BAT, WinForms 화면, 자동 실행 예약, 시간 계산 및 발표 전환 모델 |
 | `chrome-extension/` | Chrome 확장 프로그램의 매니페스트, 실행 및 화면 코드, 배정 시간과 처음 계획을 계산하는 모델 |
-| `scripts/` | 두 플랫폼의 배포 ZIP을 만드는 패키징 스크립트 |
-| `tests/` | 시간 계산, 버튼 동작, 압축을 푼 배포본의 실행 테스트 |
-| `dist/` | 로컬에서 만든 배포 ZIP |
+| `scripts/` | Windows EXE와 Chrome ZIP을 만드는 패키징 스크립트 |
+| `tests/` | 시간 계산, 버튼 동작, 배포본의 실행 테스트 |
+| `dist/` | 로컬에서 만든 EXE 및 ZIP |
 
-저장소에서 Windows 앱을 실행하려면 `windows/time-per-turn.bat`을 여세요. 두 ZIP은 루트에서 `.\scripts\Build-Release.ps1`을 실행하면 생성됩니다. 모델과 화면 테스트를 실행하는 방법은 [영문 개발자 가이드](CLAUDE.md)에 있습니다.
+저장소 루트에서 Windows PowerShell로 `.\scripts\Build-Release.ps1`을 실행하면 `dist\TimePerTurn.exe`와 Chrome ZIP이 생성됩니다. Windows 앱은 C# WinForms와 Windows에 포함된 .NET Framework를 사용합니다. C# 테스트는 `.\tests\Windows.Tests.ps1`로 실행합니다.
 
 ## 보안 사항
 
-- 네트워크 통신, 관리자 권한, 레지스트리 변경, 파일 다운로드를 사용하지 않습니다.
-- 실행 파일은 `conhost.exe`와 `powershell.exe`를 시스템 전체 경로로 호출합니다. 따라서 같은 폴더에 같은 이름의 가짜 실행 파일이 있어도 그것이 대신 실행되지 않습니다.
-- PowerShell은 이 프로세스에 한해서만 `-ExecutionPolicy RemoteSigned`로 실행됩니다. 메일이나 다운로드로 받은 사본은 서명되어 있거나, 내용을 확인한 뒤 직접 차단을 해제해야 실행됩니다.
-- `config.json`은 신뢰할 수 없는 데이터로 취급합니다. 크기를 제한하고, JSON 객체만 받으며, 모든 값의 타입과 범위를 검사합니다. 예상과 다른 값이 있으면 기본값을 사용합니다.
+- 타이머는 네트워크 통신이나 관리자 권한을 요구하지 않습니다.
+- 자동 실행을 켜면 현재 사용자 계정의 Windows 작업 스케줄러에 EXE 경로와 예약 요일 및 시간을 등록합니다.
+- 설정 파일 크기가 4KB를 넘거나 읽을 수 없으면 기본 설정으로 시작합니다.
 
 ## 디자인
 
